@@ -3,9 +3,7 @@
 namespace App\Listeners;
 
 use App\Events\FaveoAfterReply;
-use App\Model\helpdesk\Ticket\Ticket_Thread;
 use App\Model\helpdesk\Ticket\Tickets;
-use App\Notifications\Messages\WhatsAppMessage;
 use App\Services\WhatsAppService;
 
 /**
@@ -22,6 +20,7 @@ class SendWhatsAppNotifications
     ) {
     }
 
+    /** Tells the ticket owner and the main platform's admins. */
     public function handleTicketCreated(array|Tickets $data): void
     {
         $ticket = $data instanceof Tickets ? $data : $data['ticket'] ?? null;
@@ -29,60 +28,56 @@ class SendWhatsAppNotifications
             return;
         }
 
-        /*
-         * The alert always goes to one fixed business/admin number, for a
-         * ticket from ANY account. The customer's own name/phone only fill in
-         * the message text.
-         */
-        $recipient = config('whatsapp.notify_number');
-        if (! $recipient) {
-            return;
-        }
-
-        $user = $this->getTicketOwner($ticket);
-
-        /*
-         * after.ticket.created fires more than once per ticket. Send only on
-         * the first fire. add() is atomic: it writes the key only if absent and
-         * returns false when it already exists, so a second fire returns here.
-         */
-        $guardKey = 'wa_ticket_created_'.$ticket->ticket_number;
-        if (! \Cache::add($guardKey, true, now()->addHours(6))) {
-            return;
-        }
-
-        $message = $this->buildTicketCreatedMessage($ticket, $user);
-        $this->whatsAppService->send($recipient, $message);
-    }
-
-    public function handleTicketReply(FaveoAfterReply $event): void
-    {
-        /*
-         * The two places that fire this event disagree on the argument order:
-         * the agent controller passes (content, mobile, country_code, request,
-         * ticket, thread) while the v1 API passes (content, phone, request,
-         * ticket). Reading fixed positions picked up country_code as the user
-         * on the agent path and fataled on it, which also stopped every
-         * listener registered after this one -- so resolve each by type.
-         */
         try {
-            $ticket = $this->firstOfType($event, Tickets::class);
-            $user = $ticket ? $this->getTicketOwner($ticket) : null;
-
-            if (! $ticket || ! $user) {
+            /*
+             * after.ticket.created fires more than once per ticket. Send only
+             * on the first fire. add() is atomic: it writes the key only if
+             * absent and returns false when it already exists.
+             */
+            $guardKey = 'wa_ticket_created_'.$ticket->ticket_number;
+            if (! \Cache::add($guardKey, true, now()->addHours(6))) {
                 return;
             }
 
-            $thread = $this->firstOfType($event, Ticket_Thread::class) ?? $event->para1;
+            $owner = $ticket->user;
+            $ownerPhone = $this->ownerPhone($owner);
+            $ownerName = $owner ? $owner->name() : '';
 
-            $phone = $user->routeNotificationForWhatsApp();
+            $ownerMessage = "تم إنشاء تذكرتك رقم {$ticket->ticket_number} بنجاح";
+            // Same wording as the driving app's own alert.
+            $adminMessage = "تم إنشاء تذكرة جديدة بواسطة {$ownerName} برقم {$ownerPhone}";
+
+            $this->afterResponse(function () use ($ownerPhone, $ownerMessage, $adminMessage) {
+                if ($ownerPhone) {
+                    $this->deliver($ownerPhone, $ownerMessage);
+                }
+
+                foreach ($this->adminPhones() as $phone) {
+                    $this->deliver($phone, $adminMessage);
+                }
+            });
+        } catch (\Throwable $e) {
+            \Log::error('whatsapp ticket created notification failed: '.$e->getMessage());
+        }
+    }
+
+    /** Tells the ticket owner that support has replied. */
+    public function handleTicketReply(FaveoAfterReply $event): void
+    {
+        /*
+         * The two places that fire this event disagree on the argument order,
+         * so the ticket is resolved by type rather than by position.
+         */
+        try {
+            $ticket = $this->firstOfType($event, Tickets::class);
+            $phone = $ticket ? $this->ownerPhone($ticket->user) : null;
             if (! $phone) {
                 return;
             }
 
-            $message = $this->buildTicketRepliedMessage($ticket, $thread);
-            $this->whatsAppService->send($phone, $message);
-        } catch (\Exception $e) {
+            $message = "تم الرد على تذكرتك رقم {$ticket->ticket_number}";
+            $this->afterResponse(fn () => $this->deliver($phone, $message));
+        } catch (\Throwable $e) {
             /*
              * A notification is not worth losing a reply over: listeners run in
              * a chain, so anything thrown here would stop the ones after it.
@@ -103,98 +98,63 @@ class SendWhatsAppNotifications
         return null;
     }
 
-    protected function buildTicketCreatedMessage($ticket, $user): string
+    /**
+     * Run once the response has been sent, so a slow gateway or platform does
+     * not keep the person creating or answering the ticket waiting.
+     */
+    protected function afterResponse(\Closure $callback): void
     {
-        /*
-         * Same wording as the driving app's own alert:
-         *   "تم إنشاء تذكرة جديدة بواسطة {name} برقم {phone}"
-         * name/phone describe the customer who opened the ticket; the message
-         * itself is delivered to the fixed business number.
-         */
-        $name = '';
-        $phone = '';
-        if ($user) {
-            $name = method_exists($user, 'name') ? $user->name() : ($user->user_name ?? '');
-            $phone = $user->mobile ?? ($user->routeNotificationForWhatsApp() ?? '');
+        app()->terminating(function () use ($callback) {
+            try {
+                $callback();
+            } catch (\Throwable $e) {
+                \Log::error('whatsapp notification failed: '.$e->getMessage());
+            }
+        });
+    }
+
+    protected function deliver(string $phone, string $message): void
+    {
+        if (! $this->whatsAppService->send($phone, $message)) {
+            \Log::warning('whatsapp message not delivered to number ending '.substr($phone, -4));
+        }
+    }
+
+    /** Admin numbers from the JSON list in config/whatsapp_admins.json. */
+    protected function adminPhones(): array
+    {
+        $admins = json_decode((string) @file_get_contents(config('whatsapp.admins_file')), true);
+
+        if (! is_array($admins)) {
+            \Log::error('whatsapp admins file missing or not valid JSON');
+
+            return [];
         }
 
-        return WhatsAppMessage::create()
-            ->line("تم إنشاء تذكرة جديدة بواسطة {$name} برقم {$phone}")
-            ->content;
+        $phones = array_map(fn ($admin) => preg_replace('/\D/', '', (string) ($admin['phone'] ?? '')), $admins);
+
+        return array_values(array_unique(array_filter($phones)));
     }
 
-    protected function buildTicketRepliedMessage($ticket, $thread): string
+    /** The owner's number as country code + local number, digits only. */
+    protected function ownerPhone($user): ?string
     {
-        return WhatsAppMessage::create()
-            ->line("💬 New Reply on Ticket #{$ticket->ticket_number}")
-            ->line('')
-            ->line("From: {$this->getReplierName($thread)}")
-            ->line('Message: '.substr($this->getThreadBody($thread), 0, 100).(strlen($this->getThreadBody($thread)) > 100 ? '...' : ''))
-            ->line('')
-            ->action('View Ticket', $this->getTicketUrl($ticket))
-            ->content;
-    }
-
-    protected function getTicketOwner($ticket)
-    {
-        if (method_exists($ticket, 'user') && $ticket->user) {
-            return $ticket->user;
-        }
-        if (property_exists($ticket, 'user_id') && $ticket->user_id) {
-            return \App\User::find($ticket->user_id);
+        if (! $user) {
+            return null;
         }
 
-        return null;
-    }
+        $phone = preg_replace('/\D/', '', (string) ($user->mobile ?: $user->phone_number));
+        $code = ltrim(preg_replace('/\D/', '', (string) $user->country_code), '0');
 
-    protected function getPriorityLabel($priority): string
-    {
-        $labels = [
-            1 => 'Low',
-            2 => 'Medium',
-            3 => 'High',
-            4 => 'Urgent',
-        ];
-
-        return $labels[$priority] ?? 'Normal';
-    }
-
-    protected function getStatusLabel($status): string
-    {
-        $labels = [
-            1 => 'Open',
-            2 => 'Pending',
-            3 => 'Resolved',
-            4 => 'Closed',
-        ];
-
-        return $labels[$status] ?? 'Open';
-    }
-
-    protected function getThreadBody($thread): string
-    {
-        if (is_object($thread) && property_exists($thread, 'body')) {
-            return strip_tags($thread->body);
+        if (str_starts_with($phone, '00')) {
+            $phone = substr($phone, 2);
+        }
+        if ($code !== '' && str_starts_with($phone, $code)) {
+            $phone = substr($phone, strlen($code));
         }
 
-        return '';
-    }
+        $phone = ltrim($phone, '0');
 
-    protected function getReplierName($thread): string
-    {
-        if (is_object($thread) && method_exists($thread, 'user')) {
-            return $thread->user->name() ?? 'Agent';
-        }
-
-        return 'Agent';
-    }
-
-    protected function getTicketUrl($ticket): string
-    {
-        if (is_object($ticket) && property_exists($ticket, 'id')) {
-            return url("/ticket/{$ticket->id}");
-        }
-
-        return url('/ticket');
+        return $phone === '' ? null : $code.$phone;
     }
 }
